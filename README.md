@@ -7,6 +7,32 @@ Open WebUI fork that stores **everything in IBM Db2**:
 
 Includes a one-script OpenShift installer that also deploys a Db2 Community Edition container.
 
+## Architecture
+
+```mermaid
+flowchart LR
+    U["Browser"] -->|HTTPS| R["OpenShift Route<br/>edge TLS"]
+    R --> S["Service openwebui:8080"]
+    subgraph NS["Namespace openwebui-db2"]
+        S --> OW["Pod openwebui<br/>FastAPI + Svelte UI<br/>slim image"]
+        OW -->|SQLAlchemy async<br/>db2+ibm_db_async| DB[("StatefulSet db2-0<br/>Db2 Community 12.1.5<br/>database OWUIDB")]
+        OW -->|VECTOR_DB=db2<br/>VECTOR + VECTOR_DISTANCE| DB
+        OW --- PV1[("PVC openwebui-data 5Gi<br/>uploaded files, cache")]
+        DB --- PV2[("PVC db2-data 30Gi")]
+        BC["BuildConfig + ImageStream<br/>in-cluster build"] -.->|image| OW
+    end
+    OW -->|chat, embeddings| LLM["Ollama / OpenAI-compatible / vLLM<br/>external to this namespace"]
+```
+
+| Layer | Component | Stored in Db2 |
+|---|---|---|
+| Relational | users, auth, chats, chat messages, files (metadata), knowledge, notes, folders, groups, models, config | 52 tables in schema `DB2INST1` |
+| Vector | RAG chunks and embeddings | table `DOCUMENT_CHUNK` (`EMBEDDING VECTOR(768, FLOAT32)`, `TEXT`, `VMETADATA` CLOB) |
+| Files | uploaded original files | **not in Db2**: PVC `openwebui-data` (`/app/backend/data/uploads`) |
+| LLM / embedding | chat completions, `nomic-embed-text` | external service, nothing stored in Db2 |
+
+RAG flow: upload -> text extraction (pypdf, docx2txt, text) -> chunking -> embedding model -> `INSERT` into `DOCUMENT_CHUNK`. A question is embedded, `VECTOR_DISTANCE(EMBEDDING, ?, COSINE)` returns the nearest chunks (filtered by `COLLECTION_NAME`), and they go into the LLM prompt.
+
 ## Install on OpenShift
 
 ```bash
@@ -39,32 +65,6 @@ The first user to sign up becomes admin.
 | `RAG_EMBEDDING_ENGINE` | `ollama` | Slim image has no local embedding models |
 | `DEFAULT_MODEL_PARAMS` | `{"function_calling":"legacy"}` | Prompt-based tool use. Servers such as vLLM without `--enable-auto-tool-choice` reject native `tool_choice: auto`. Per-model override in Admin > Models. The value is also persisted in the DB config once saved in the UI, and then wins over the env var |
 
-## Solution architecture
-
-```mermaid
-flowchart LR
-    U[Browser] -->|HTTPS| R[OpenShift Route<br/>edge TLS]
-    R --> S[Service openwebui:8080]
-    subgraph NS[Namespace openwebui-db2]
-        S --> OW[Pod openwebui<br/>FastAPI + Svelte UI<br/>slim image]
-        OW -->|SQLAlchemy async<br/>db2+ibm_db_async| DB[(StatefulSet db2-0<br/>Db2 Community 12.1.5<br/>database OWUIDB)]
-        OW -->|VECTOR_DB=db2<br/>VECTOR + VECTOR_DISTANCE| DB
-        OW --- PV1[(PVC openwebui-data 5Gi<br/>uploaded files, cache)]
-        DB --- PV2[(PVC db2-data 30Gi)]
-        BC[BuildConfig + ImageStream<br/>in-cluster build] -.image.-> OW
-    end
-    OW -->|chat, embeddings| LLM[Ollama / OpenAI-compatible / vLLM<br/>external to this namespace]
-```
-
-| Layer | Component | Stored in Db2 |
-|---|---|---|
-| Relational | users, auth, chats, chat messages, files (metadata), knowledge, notes, folders, groups, models, config | 52 tables in schema `DB2INST1` |
-| Vector | RAG chunks and embeddings | table `DOCUMENT_CHUNK` (`EMBEDDING VECTOR(768, FLOAT32)`, `TEXT`, `VMETADATA` CLOB) |
-| Files | uploaded original files | **not in Db2**: PVC `openwebui-data` (`/app/backend/data/uploads`) |
-| LLM / embedding | chat completions, `nomic-embed-text` | external service, nothing stored in Db2 |
-
-RAG flow: upload -> text extraction (pypdf, docx2txt, text) -> chunking -> embedding model -> `INSERT` into `DOCUMENT_CHUNK`. A question is embedded, `VECTOR_DISTANCE(EMBEDDING, ?, COSINE)` returns the nearest chunks (filtered by `COLLECTION_NAME`), and they go into the LLM prompt.
-
 ## Inspect the Db2 tables
 
 **1. Db2 command line inside the pod (no setup):**
@@ -90,9 +90,7 @@ Connection: driver `Db2 LUW`, host `localhost`, port `50000`, database `OWUIDB`,
 
 Useful tables: `USER`, `AUTH`, `CHAT`, `CHAT_MESSAGE`, `FILE`, `KNOWLEDGE`, `KNOWLEDGE_FILE`, `NOTE`, `GROUP`, `CONFIG`, `DOCUMENT_CHUNK`. Reserved words (`USER`, `GROUP`, `FILE`) need double quotes in some tools.
 
-
-
-## Architecture
+## Implementation Details
 
 | File | Role |
 |---|---|
@@ -118,53 +116,67 @@ Useful tables: `USER`, `AUTH`, `CHAT`, `CHAT_MESSAGE`, `FILE`, `KNOWLEDGE`, `KNO
 
 ```mermaid
 flowchart TB
-    U[Users] -->|HTTPS| RT[OpenShift Route / Ingress<br/>TLS, sticky sessions]
-    RT --> SVC[Service openwebui]
+    U["Users"] -->|HTTPS| RT["OpenShift Route / Ingress<br/>TLS, sticky sessions"]
+    RT --> SVC["Service openwebui"]
 
-    subgraph APP[Open WebUI tier: 2..N replicas, HPA]
+    subgraph APP["Open WebUI tier: 2..N replicas, HPA"]
         direction LR
-        P1[Pod openwebui 1]
-        P2[Pod openwebui 2]
-        PN[Pod openwebui N]
+        P1["Pod openwebui 1"]
+        P2["Pod openwebui 2"]
+        PN["Pod openwebui N"]
     end
-    SVC --> P1 & P2 & PN
+    SVC --> P1
+    SVC --> P2
+    SVC --> PN
 
-    RD[(Redis<br/>sessions + WebSocket<br/>ENABLE_WEBSOCKET_SUPPORT)]
-    P1 & P2 & PN --- RD
+    RD[("Redis<br/>sessions + WebSocket<br/>ENABLE_WEBSOCKET_SUPPORT")]
+    P1 --- RD
+    P2 --- RD
+    PN --- RD
 
-    FS[(Shared file storage<br/>RWX PVC e.g. ODF/NFS<br/>or S3 via STORAGE_PROVIDER)]
-    P1 & P2 & PN --- FS
+    FS[("Shared file storage<br/>RWX PVC e.g. ODF/NFS<br/>or S3 via STORAGE_PROVIDER")]
+    P1 --- FS
+    P2 --- FS
+    PN --- FS
 
-    subgraph DBT[Db2 tier: licensed Db2 Standard/Advanced]
+    subgraph DBT["Db2 tier: licensed Db2 Standard/Advanced"]
         direction LR
-        PRI[(Db2 primary<br/>8+ CPU, 32+ GiB)]
-        STB[(Db2 standby<br/>HADR)]
+        PRI[("Db2 primary<br/>8+ CPU, 32+ GiB")]
+        STB[("Db2 standby<br/>HADR")]
         PRI <-->|HADR sync| STB
     end
-    P1 & P2 & PN -->|relational: DATABASE_POOL_SIZE up<br/>vector: DB2_VECTOR_POOL_SIZE up| PRI
+    P1 -->|relational + vector| PRI
+    P2 -->|relational + vector| PRI
+    PN -->|relational + vector| PRI
 
-    subgraph OPS[Operations]
-        BK[Scheduled BACKUP DATABASE<br/>to object storage]
-        IDX[Scheduled vector index rebuild<br/>DOCUMENT_CHUNK_VEC_IDX]
-        CLN[Cleanup job for orphan files<br/>and chunks]
-        MON[Monitoring + alerts<br/>pod, Db2, LLM latency]
+    subgraph OPS["Operations"]
+        BK["Scheduled BACKUP DATABASE<br/>to object storage"]
+        IDX["Scheduled vector index rebuild<br/>DOCUMENT_CHUNK_VEC_IDX"]
+        CLN["Cleanup job for orphan files<br/>and chunks"]
+        MON["Monitoring + alerts<br/>pod, Db2, LLM latency"]
     end
     PRI --- BK
     PRI --- IDX
     PRI --- CLN
-    APP -.metrics.-> MON
-    PRI -.metrics.-> MON
+    P1 -.->|metrics| MON
+    PRI -.->|metrics| MON
 
-    subgraph LLMT[Model tier: scales separately]
-        LB[Load balancer / gateway]
-        G1[GPU inference<br/>vLLM / Ollama]
-        EMB[Embedding service<br/>nomic-embed-text]
+    subgraph LLMT["Model tier: scales separately"]
+        LB["Load balancer / gateway"]
+        G1["GPU inference<br/>vLLM / Ollama"]
+        EMB["Embedding service<br/>nomic-embed-text"]
         LB --> G1
     end
-    P1 & P2 & PN -->|chat completions| LB
-    P1 & P2 & PN -->|embeddings| EMB
+    P1 -->|chat completions| LB
+    P2 -->|chat completions| LB
+    PN -->|chat completions| LB
+    P1 -->|embeddings| EMB
+    P2 -->|embeddings| EMB
+    PN -->|embeddings| EMB
 
-    EXT[Optional: Tika / Docling<br/>for PPTX, scanned PDF, OCR] -.-> P1 & P2 & PN
+    EXT["Optional: Tika / Docling<br/>for PPTX, scanned PDF, OCR"] -.-> P1
+    EXT -.-> P2
+    EXT -.-> PN
 ```
 
 | # | Production change | Why | Current state |
