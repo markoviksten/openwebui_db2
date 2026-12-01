@@ -15,3 +15,4 @@ class VectorType(StrEnum):
     WEAVIATE = 'weaviate'
     OPENGAUSS = 'opengauss'
     VALKEY = 'valkey'
+    DB2 = 'db2'

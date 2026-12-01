@@ -6,6 +6,7 @@ from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Query
 from open_webui.internal.db import get_async_session, strip_nul_from_json
+from open_webui.internal.db_compat import recursive_cte
 from open_webui.models.access_grants import AccessGrant, AccessGrants
 from open_webui.models.channels import ChannelMember, Channels
 from open_webui.models.chat_messages import ChatMessage
@@ -95,6 +96,16 @@ def title_rank(title, query: str):
 
 def message_match_sql(table: str, dialect: str, key: str):
     # Identifiers are internal constants; all user input remains bound parameters.
+    if dialect == 'db2':
+        if table != 'chat':
+            # Legacy messages embedded in the chat JSON cannot be iterated in Db2 SQL.
+            return text('1 = 0')
+        return text(
+            'EXISTS (SELECT 1 FROM chat_message AS m WHERE m.chat_id = chat.id '
+            "AND LOWER(CASE WHEN SUBSTR(m.content, 1, 1) = '\"' "
+            'THEN SUBSTR(m.content, 2, LENGTH(m.content) - 2) END) '
+            f"LIKE CAST(:{key} AS VARCHAR(2000)) ESCAPE '\\')"
+        )
     if dialect == 'sqlite':
         sources = [f"json_each({table}.chat, '$.history.messages')", f"json_each({table}.chat, '$.messages')"]
         legacy_content = (
@@ -156,13 +167,12 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
             .exists()
         )
 
-    # UNION (not UNION ALL) terminates even if malformed folder data contains a cycle.
-    folders = (
-        select(Folder.id)
-        .where(or_(Folder.user_id == user.id, granted('folder', Folder.id, True)))
-        .cte('search_folders', recursive=True)
+    # UNION (not UNION ALL) terminates even if malformed folder data contains a cycle (Db2: depth-capped).
+    folders = recursive_cte(
+        select(Folder.id).where(or_(Folder.user_id == user.id, granted('folder', Folder.id, True))),
+        lambda chain: select(Folder.id).where(Folder.parent_id == chain.c.id),
+        'search_folders',
     )
-    folders = folders.union(select(Folder.id).join(folders, Folder.parent_id == folders.c.id))
     folder_rows = (
         await db.execute(
             select(Folder.id, Folder.name, Folder.parent_id, Folder.user_id).where(Folder.id.in_(select(folders.c.id)))

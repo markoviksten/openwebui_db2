@@ -97,15 +97,27 @@ async def open_inbox(user=Depends(get_verified_user), db: AsyncSession = Depends
     now = time.time_ns()
     # A single UPDATE acknowledges only rows visible to this statement. A late
     # commit with an older created_at must remain unseen (no timestamp watermark).
-    result = await db.execute(
-        update(Notification)
-        .where(clause, Notification.seen_at.is_(None))
-        .values(seen_at=now, updated_at=now)
-        .returning(Notification.id)
-        .execution_options(synchronize_session=False)
-    )
-    # SQLite reports rowcount=-1 for UPDATEs containing the recursive folder CTE.
-    acknowledged = len(result.scalars().all())
+    if db.get_bind().dialect.name == 'db2':
+        # Db2 has no UPDATE ... RETURNING: count the unseen rows, then update them.
+        acknowledged = await db.scalar(
+            select(func.count()).select_from(Notification).where(clause, Notification.seen_at.is_(None))
+        )
+        await db.execute(
+            update(Notification)
+            .where(clause, Notification.seen_at.is_(None))
+            .values(seen_at=now, updated_at=now)
+            .execution_options(synchronize_session=False)
+        )
+    else:
+        result = await db.execute(
+            update(Notification)
+            .where(clause, Notification.seen_at.is_(None))
+            .values(seen_at=now, updated_at=now)
+            .returning(Notification.id)
+            .execution_options(synchronize_session=False)
+        )
+        # SQLite reports rowcount=-1 for UPDATEs containing the recursive folder CTE.
+        acknowledged = len(result.scalars().all())
     await db.commit()
     await emit_changes({user.id})
     page = await inbox_page(user, clause=clause, db=db)
@@ -126,17 +138,25 @@ async def read_inbox_item(id: str, user=Depends(get_verified_user), db: AsyncSes
     await _check_notifications_enabled()
     clause = await visible_clause(user, db=db)
     now = time.time_ns()
-    row = await db.scalar(
-        update(Notification)
-        .where(clause, Notification.id == id)
-        .values(
-            seen_at=func.coalesce(Notification.seen_at, now),
-            read_at=func.coalesce(Notification.read_at, now),
-            updated_at=now,
+    values = {
+        'seen_at': func.coalesce(Notification.seen_at, now),
+        'read_at': func.coalesce(Notification.read_at, now),
+        'updated_at': now,
+    }
+    if db.get_bind().dialect.name == 'db2':
+        # Db2 has no UPDATE ... RETURNING: update, then reload the row.
+        await db.execute(update(Notification).where(clause, Notification.id == id).values(**values))
+        row = await db.scalar(
+            select(Notification).where(clause, Notification.id == id).execution_options(populate_existing=True)
         )
-        .returning(Notification)
-        .execution_options(populate_existing=True)
-    )
+    else:
+        row = await db.scalar(
+            update(Notification)
+            .where(clause, Notification.id == id)
+            .values(**values)
+            .returning(Notification)
+            .execution_options(populate_existing=True)
+        )
     if not row:
         raise HTTPException(404, 'Notification not found')
     response = (await hydrate([row], db=db))[0]

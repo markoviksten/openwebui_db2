@@ -290,6 +290,12 @@ elif DATABASE_TYPE == 'sqlite+sqlcipher' and not os.getenv('DATABASE_URL'):
 if 'postgres://' in DATABASE_URL:
     DATABASE_URL = DATABASE_URL.replace('postgres://', 'postgresql://')
 
+# IBM Db2: db2:// (or ibm_db_sa://) selects the Open WebUI Db2 dialect (sync here, async in internal/db.py).
+for _db2_prefix in ('db2://', 'ibm_db_sa://', 'db2+ibm_db://', 'db2+ibm_db_async://'):
+    if DATABASE_URL.startswith(_db2_prefix):
+        DATABASE_URL = 'db2+ibm_db_owui://' + DATABASE_URL[len(_db2_prefix) :]
+        break
+
 DATABASE_SCHEMA = os.getenv('DATABASE_SCHEMA', None)
 DATABASE_ENABLE_IAM_TOKEN_AUTH = os.getenv('DATABASE_ENABLE_IAM_TOKEN_AUTH', 'False').lower() == 'true'
 

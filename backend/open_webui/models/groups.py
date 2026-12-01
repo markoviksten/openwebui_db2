@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 
 from open_webui.env import DEFAULT_GROUP_SHARE_PERMISSION
 from open_webui.internal.db import Base, JSONField, get_async_db_context, get_async_db
+from open_webui.internal.db_compat import recursive_cte
 from open_webui.models.access_grants import AccessGrant
 from open_webui.models.files import FileMetadataResponse
 from pydantic import BaseModel, ConfigDict, field_validator
@@ -195,28 +196,30 @@ def resolve_group_default_models(groups):
 
 def ancestor_groups(group_ids):
     """Identifier-only recursion: UNION also terminates on externally introduced cycles."""
-    chain = select(Group.id.label('group_id')).where(Group.id.in_(group_ids)).cte(recursive=True)
-    return chain.union(
-        select(Group.parent_group_id).join(chain, Group.id == chain.c.group_id).where(Group.parent_group_id.isnot(None))
+    return recursive_cte(
+        select(Group.id.label('group_id')).where(Group.id.in_(group_ids)),
+        lambda chain: select(Group.parent_group_id).where(
+            Group.id == chain.c.group_id, Group.parent_group_id.isnot(None)
+        ),
     )
 
 
 def descendant_groups(group_ids):
-    chain = (
-        select(Group.id.label('root_id'), Group.id.label('group_id')).where(Group.id.in_(group_ids)).cte(recursive=True)
+    return recursive_cte(
+        select(Group.id.label('root_id'), Group.id.label('group_id')).where(Group.id.in_(group_ids)),
+        lambda chain: select(chain.c.root_id, Group.id).where(Group.parent_group_id == chain.c.group_id),
     )
-    return chain.union(select(chain.c.root_id, Group.id).join(chain, Group.parent_group_id == chain.c.group_id))
 
 
 def user_group_memberships(user_ids, include_inherited=False):
     direct = select(GroupMember.user_id, GroupMember.group_id).where(GroupMember.user_id.in_(user_ids))
     if not include_inherited:
         return direct.subquery()
-    chain = direct.cte(recursive=True)
-    return chain.union(
-        select(chain.c.user_id, Group.parent_group_id)
-        .join(Group, Group.id == chain.c.group_id)
-        .where(Group.parent_group_id.isnot(None))
+    return recursive_cte(
+        direct,
+        lambda chain: select(chain.c.user_id, Group.parent_group_id).where(
+            Group.id == chain.c.group_id, Group.parent_group_id.isnot(None)
+        ),
     )
 
 
@@ -241,8 +244,11 @@ async def hierarchy_transaction():
                 await db.execute(text('BEGIN IMMEDIATE'))
             elif db.bind.dialect.name == 'postgresql':
                 await db.execute(text('SELECT pg_advisory_xact_lock(731947205)'))
+            elif db.bind.dialect.name == 'db2':
+                table = db.bind.dialect.identifier_preparer.format_table(Group.__table__)
+                await db.execute(text(f'LOCK TABLE {table} IN EXCLUSIVE MODE'))
             else:
-                raise RuntimeError('Group hierarchy requires SQLite or PostgreSQL')
+                raise RuntimeError('Group hierarchy requires SQLite, PostgreSQL or Db2')
             yield db
             await db.commit()
         except Exception:
@@ -403,7 +409,7 @@ class GroupTable:
 
                 if 'share' in filter:
                     share_value = filter['share']
-                    stmt = stmt.filter(Group.data.op('->>')('share') == str(share_value))
+                    stmt = stmt.filter(Group.data['share'].as_string() == str(share_value))
 
             # Get total count
             count_result = await db.execute(select(func.count()).select_from(stmt.subquery()))

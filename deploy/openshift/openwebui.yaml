@@ -1,0 +1,141 @@
+# Open WebUI on IBM Db2 (apply with `oc apply -n <ns>`; db2.yaml must be applied first).
+# Requires Secret "owui-secrets" with keys DB2INST1_PASSWORD and WEBUI_SECRET_KEY.
+# The image is built in-cluster: `oc start-build openwebui --from-dir=. --follow`.
+apiVersion: image.openshift.io/v1
+kind: ImageStream
+metadata:
+  name: openwebui
+---
+apiVersion: build.openshift.io/v1
+kind: BuildConfig
+metadata:
+  name: openwebui
+spec:
+  source:
+    type: Binary
+  strategy:
+    type: Docker
+    dockerStrategy:
+      buildArgs:
+        - { name: USE_SLIM, value: "true" }
+        - { name: INSTALL_DB2, value: "true" }
+        - { name: USE_PERMISSION_HARDENING, value: "true" }
+      env:
+        # Vite/Rollup needs a large heap to bundle the frontend.
+        - { name: NODE_OPTIONS, value: "--max-old-space-size=8192" }
+  output:
+    to:
+      kind: ImageStreamTag
+      name: openwebui:latest
+  resources:
+    requests: { cpu: "2", memory: 8Gi }
+    limits: { cpu: "6", memory: 16Gi }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: openwebui-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openwebui
+  annotations:
+    image.openshift.io/triggers: '[{"from":{"kind":"ImageStreamTag","name":"openwebui:latest"},"fieldPath":"spec.template.spec.containers[?(@.name==\"openwebui\")].image"}]'
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: openwebui
+  template:
+    metadata:
+      labels:
+        app: openwebui
+    spec:
+      containers:
+        - name: openwebui
+          image: openwebui:latest
+          ports:
+            - { containerPort: 8080, name: http }
+          env:
+            - name: DB2_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: owui-secrets, key: DB2INST1_PASSWORD }
+            # Relational store: all application data lives in Db2.
+            - name: DATABASE_URL
+              value: "db2://db2inst1:$(DB2_PASSWORD)@db2:50000/OWUIDB"
+            - { name: ENABLE_DB_MIGRATIONS, value: "true" }
+            # Vector store: RAG chunks and embeddings live in Db2 (VECTOR type).
+            - { name: VECTOR_DB, value: db2 }
+            # Must equal the output dimension of the embedding model (nomic-embed-text = 768).
+            - { name: DB2_VECTOR_INITIALIZE_MAX_VECTOR_LENGTH, value: "768" }
+            - { name: DB2_VECTOR_DISTANCE_STRATEGY, value: cosine }
+            # Default to prompt-based tool use: many OpenAI-compatible servers (vLLM without
+            # --enable-auto-tool-choice) reject the native `tools` parameter. Admins can switch
+            # models to "native" in Admin Settings > Models.
+            - name: DEFAULT_MODEL_PARAMS
+              value: '{"function_calling":"legacy"}'
+            # Embeddings and chat models come from Ollama.
+            - { name: OLLAMA_BASE_URL, value: "http://ollama.ollama.svc:11434" }
+            - { name: RAG_EMBEDDING_ENGINE, value: ollama }
+            - { name: RAG_EMBEDDING_MODEL, value: "nomic-embed-text:latest" }
+            - { name: RAG_OLLAMA_BASE_URL, value: "http://ollama.ollama.svc:11434" }
+            - name: WEBUI_SECRET_KEY
+              valueFrom:
+                secretKeyRef: { name: owui-secrets, key: WEBUI_SECRET_KEY }
+            - { name: DATA_DIR, value: /app/backend/data }
+            - { name: SCARF_NO_ANALYTICS, value: "true" }
+            - { name: DO_NOT_TRACK, value: "true" }
+            - { name: ANONYMIZED_TELEMETRY, value: "false" }
+          readinessProbe:
+            httpGet: { path: /health, port: 8080 }
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: { path: /health, port: 8080 }
+            initialDelaySeconds: 300
+            periodSeconds: 30
+            timeoutSeconds: 10
+          resources:
+            requests: { cpu: 250m, memory: 1Gi }
+            limits: { cpu: "2", memory: 4Gi }
+          volumeMounts:
+            - { name: data, mountPath: /app/backend/data }
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: openwebui-data }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openwebui
+spec:
+  selector:
+    app: openwebui
+  ports:
+    - { name: http, port: 8080, targetPort: 8080 }
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: openwebui
+  annotations:
+    haproxy.router.openshift.io/timeout: 10m
+spec:
+  to:
+    kind: Service
+    name: openwebui
+  port:
+    targetPort: http
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect

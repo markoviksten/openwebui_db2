@@ -2,6 +2,7 @@
 
 import math
 
+from open_webui.internal.db_compat import JsonQuery, JsonValue, is_db2
 from open_webui.models.chat_messages import ChatMessage, _token_columns
 from open_webui.models.chats import Chat
 from open_webui.models.folders import Folder
@@ -11,14 +12,19 @@ from open_webui.utils.session_records import safe_snippet
 from sqlalchemy import (
     ARRAY,
     JSON,
+    Boolean,
     Float,
     Integer,
+    String,
     Text,
+    column,
+    text,
     case,
     cast,
     distinct,
     func,
     literal,
+    literal_column,
     or_,
     select,
     true,
@@ -28,6 +34,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 
 def json_text(db, column, *path):
+    if is_db2(db.get_bind()):
+        if not path:
+            # JSON_VALUE cannot read a scalar root: strip the quotes of a stored JSON string.
+            return case((func.substr(column, 1, 1) == '"', func.substr(column, 2, func.length(column) - 2)))
+        return JsonValue(column, literal_column("'$." + '.'.join(str(key) for key in path) + "'"))
     if db.get_bind().dialect.name == 'sqlite':
         return func.json_extract(column, '$' + ''.join(f'.{key}' for key in path))
     return (
@@ -38,6 +49,9 @@ def json_text(db, column, *path):
 
 
 def json_type(db, column):
+    if is_db2(db.get_bind()):
+        first = func.substr(column, 1, 1)
+        return case((first == '[', 'array'), (first == '{', 'object'), (first == '"', 'string'))
     return func.json_type(column) if db.get_bind().dialect.name == 'sqlite' else func.json_typeof(column)
 
 
@@ -272,7 +286,17 @@ async def session_messages(
     content = case(
         (json_type(db, ChatMessage.content).in_(['text', 'string']), json_text(db, ChatMessage.content)), else_=None
     )
-    output_count = func.json_array_length(ChatMessage.output)
+    if is_db2(db.get_bind()):
+        counter = db2_index_table('output_count')
+        output_count = (
+            select(func.count())
+            .select_from(counter)
+            .where(JsonQuery(ChatMessage.output, db2_item_path(counter.c.n)).isnot(None))
+            .correlate(ChatMessage)
+            .scalar_subquery()
+        )
+    else:
+        output_count = func.json_array_length(ChatMessage.output)
     output_count = case((json_type(db, ChatMessage.output) == 'array', output_count), else_=0)
     rows = (
         (
@@ -322,7 +346,32 @@ def finite_number(value):
         return None
 
 
+DB2_MAX_OUTPUT_ITEMS = 200
+
+
+def db2_index_table(name):
+    """Inline table of array indexes 0..N-1 (Db2 has no table-valued JSON functions)."""
+    rows = ', '.join(f'({i})' for i in range(DB2_MAX_OUTPUT_ITEMS))
+    return text(f'SELECT n FROM (VALUES {rows}) AS t(n)').columns(column('n', Integer)).subquery(name)
+
+
+def db2_item_path(index):
+    """SQL path ``'$.<index>'``: Db2 exposes a root array as an object keyed by position."""
+    return literal_column("'$.'") + cast(index, String)
+
+
+def items_join(db, items):
+    """Join condition between a message and its output items (an item must exist on Db2)."""
+    if is_db2(db.get_bind()):
+        return JsonQuery(ChatMessage.output, db2_item_path(items.c.n)).isnot(None)
+    return true()
+
+
 def output_items(db):
+    if is_db2(db.get_bind()):
+        items = db2_index_table('output_items')
+        value = JsonQuery(ChatMessage.output, db2_item_path(items.c.n))
+        return items, items.c.n, lambda key: json_text(db, value, key)
     empty = literal('[]') if db.get_bind().dialect.name == 'sqlite' else cast(literal('[]'), JSON)
     output = case((json_type(db, ChatMessage.output) == 'array', ChatMessage.output), else_=empty)
     if db.get_bind().dialect.name == 'sqlite':
@@ -382,7 +431,7 @@ async def message_events(
             (func.length(cast(details, Text)) > 2000).label('truncated'),
         )
         .select_from(ChatMessage)
-        .join(items, true())
+        .join(items, items_join(db, items))
         .where(ChatMessage.id == message_id, ChatMessage.chat_id == chat_id)
     )
     rows = (await db.execute(statement.order_by(index).offset(skip).limit(limit + 1))).mappings().all()
@@ -463,7 +512,7 @@ async def session_trace(
             func.substr(cast(field('duration'), Text), 1, 64).label('duration_seconds'),
         )
         .select_from(ChatMessage)
-        .join(items, true())
+        .join(items, items_join(db, items))
         .where(*filters)
     )
     # Pair by saved message/call identity before pagination, never by adjacent rows.
@@ -577,7 +626,9 @@ async def trace_chart(db, trace, responses):
 
     # Validate numeric text before casting, including on PostgreSQL. Malformed saved values are unknown.
     def number(column):
-        if db.get_bind().dialect.name == 'sqlite':
+        if is_db2(db.get_bind()):
+            valid = func.regexp_like(column, r'^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]{1,2})?$', type_=Boolean)
+        elif db.get_bind().dialect.name == 'sqlite':
             valid_json = case((func.json_valid(column), column), else_='null')
             valid = func.json_type(valid_json).in_(['integer', 'real'])
         else:

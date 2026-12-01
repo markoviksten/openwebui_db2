@@ -737,6 +737,14 @@ class Loader:
                     return CSVLoaderWithSummary(file_path, filename, self._detect_text_encoding(file_path))
                 if file_ext in ['htm', 'html']:
                     return HTMLLoader(file_path, encoding=self._detect_text_encoding(file_path))
+                if file_ext == 'pdf':
+                    return PDFLoader(
+                        file_path,
+                        extract_images=False,
+                        mode=self.config['rag.pdf_loader_mode'],
+                    )
+                if file_ext == 'docx':
+                    return DocxLoader(file_path)
                 if file_ext in ['txt', 'md', 'markdown', 'rst', 'xml'] or self._is_text_file(
                     file_ext, file_content_type
                 ):

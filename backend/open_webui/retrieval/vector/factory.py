@@ -17,10 +17,10 @@ class Vector:
         """
         get vector db instance by vector type
         """
-        if USE_SLIM and vector_type != VectorType.PGVECTOR:
+        if USE_SLIM and vector_type not in (VectorType.PGVECTOR, VectorType.DB2):
             raise HTTPException(
                 503,
-                'Slim requires PostgreSQL/pgvector for vector storage. Set VECTOR_DB=pgvector and PGVECTOR_DB_URL, or use the standard image.',
+                'Slim requires PostgreSQL/pgvector or Db2 for vector storage. Set VECTOR_DB=pgvector or db2, or use the standard image.',
             )
         match vector_type:
             case VectorType.MILVUS:
@@ -71,6 +71,10 @@ class Vector:
                 )
 
                 return MariaDBVectorClient()
+            case VectorType.DB2:
+                from open_webui.retrieval.vector.dbs.db2 import Db2VectorClient
+
+                return Db2VectorClient()
             case VectorType.ELASTICSEARCH:
                 from open_webui.retrieval.vector.dbs.elasticsearch import (
                     ElasticsearchClient,

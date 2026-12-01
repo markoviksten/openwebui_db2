@@ -72,13 +72,21 @@ def run_migrations():
         migrations_path = OPEN_WEBUI_DIR / 'migrations'
         alembic_cfg.set_main_option('script_location', str(migrations_path))
 
+        if DATABASE_URL.startswith('db2+'):
+            # Db2: build a fresh schema from the models; revisions only run on existing installs.
+            from open_webui.internal.db import engine
+            from open_webui.internal.db2_schema import bootstrap_db2_schema
+
+            if bootstrap_db2_schema(engine, alembic_cfg):
+                return
         command.upgrade(alembic_cfg, 'head')
     except Exception as e:
         log.exception(f'Error running migrations: {e}')
         raise
 
 
-if ENABLE_DB_MIGRATIONS:
+# Db2 bootstraps its schema from the models, which import this module; defer to the end of the file.
+if ENABLE_DB_MIGRATIONS and not DATABASE_URL.startswith('db2+'):
     run_migrations()
 
 
@@ -501,6 +509,19 @@ if VECTOR_DB == 'chroma' and not USE_SLIM:
     CHROMA_HTTP_SSL = os.getenv('CHROMA_HTTP_SSL', 'false').lower() == 'true'
 # this uses the model defined in the Dockerfile ENV variable. If you dont use docker or docker based deployments such as k8s, the default embedding model will be used (sentence-transformers/all-MiniLM-L6-v2)
 
+
+# IBM Db2 vector (db2): defaults to the relational DATABASE_URL when that is a Db2 URL
+_db2_default_url = DATABASE_URL if DATABASE_URL.startswith('db2+') else ''
+DB2_VECTOR_DB_URL = os.getenv('DB2_VECTOR_DB_URL', '').strip() or _db2_default_url
+for _p in ('db2://', 'ibm_db_sa://', 'db2+ibm_db://', 'db2+ibm_db_async://'):
+    if DB2_VECTOR_DB_URL.startswith(_p):
+        DB2_VECTOR_DB_URL = 'db2+ibm_db_owui://' + DB2_VECTOR_DB_URL[len(_p) :]
+        break
+DB2_VECTOR_INITIALIZE_MAX_VECTOR_LENGTH = int(os.getenv('DB2_VECTOR_INITIALIZE_MAX_VECTOR_LENGTH', '1536') or '1536')
+DB2_VECTOR_DISTANCE_STRATEGY = os.getenv('DB2_VECTOR_DISTANCE_STRATEGY', 'cosine').strip().lower()
+DB2_VECTOR_CREATE_INDEX = os.getenv('DB2_VECTOR_CREATE_INDEX', 'true').lower() == 'true'
+DB2_VECTOR_SCHEMA = os.getenv('DB2_VECTOR_SCHEMA', '').strip()
+DB2_VECTOR_POOL_SIZE = int(os.getenv('DB2_VECTOR_POOL_SIZE', '5') or '5')
 
 # MariaDB Vector (mariadb-vector)
 MARIADB_VECTOR_DB_URL = os.getenv('MARIADB_VECTOR_DB_URL', '').strip()
@@ -3428,6 +3449,9 @@ DEFAULT_CONFIG = {
 
 ENABLE_PERSISTENT_CONFIG = os.getenv('ENABLE_PERSISTENT_CONFIG', 'True').lower() == 'true'
 ENABLE_OAUTH_PERSISTENT_CONFIG = os.getenv('ENABLE_OAUTH_PERSISTENT_CONFIG', 'False').lower() == 'true'
+
+if ENABLE_DB_MIGRATIONS and DATABASE_URL.startswith('db2+'):
+    run_migrations()
 
 Config.configure(
     defaults=DEFAULT_CONFIG,

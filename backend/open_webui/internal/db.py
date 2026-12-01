@@ -190,10 +190,13 @@ class JSONField(types.TypeDecorator):  # TEXT-backed JSON storage
         return JSONField(length=self.impl.length)
 
 
+if DATABASE_URL.startswith('db2+'):
+    import open_webui.internal.db2_dialect as _db2_dialect  # registers the Db2 dialects
+
 if USE_SLIM:
-    if make_url(DATABASE_URL).get_backend_name() not in ('sqlite', 'postgresql', 'postgres'):
+    if make_url(DATABASE_URL).get_backend_name() not in ('sqlite', 'postgresql', 'postgres', 'db2'):
         raise ValueError(
-            'Slim requires SQLite or PostgreSQL for DATABASE_URL. Use the standard image for other databases.'
+            'Slim requires SQLite, PostgreSQL or Db2 for DATABASE_URL. Use the standard image for other databases.'
         )
     if DATABASE_ENABLE_IAM_TOKEN_AUTH:
         raise ValueError(
@@ -295,6 +298,8 @@ def _make_async_url(url: str) -> str:
         )
     if url.startswith('sqlite:///') or url.startswith('sqlite://'):
         return url.replace('sqlite://', 'sqlite+aiosqlite://', 1)
+    if url.startswith('db2+ibm_db_owui://'):
+        return url.replace('db2+ibm_db_owui://', 'db2+ibm_db_async://', 1)
     # psycopg v3 — auto-selects async mode with create_async_engine
     if url.startswith('postgresql+psycopg2://'):
         return url.replace('postgresql+psycopg2://', 'postgresql+psycopg://', 1)

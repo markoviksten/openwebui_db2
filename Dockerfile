@@ -186,6 +186,22 @@ RUN --mount=from=ghcr.io/astral-sh/uv:0.12.10,source=/uv,target=/bin/uv \
     if [ -d /app/backend/data/cache ]; then chmod -R a+rX /app/backend/data/cache; fi; \
     rm -rf /var/lib/apt/lists/*;
 
+# IBM Db2 support (relational store and vector store). Kept outside the hash-locked
+# install above; ibm_db ships its own clidriver, libxml2 is a runtime dependency.
+ARG INSTALL_DB2=true
+RUN --mount=from=ghcr.io/astral-sh/uv:0.12.10,source=/uv,target=/bin/uv \
+    if [ "$INSTALL_DB2" = "true" ]; then \
+    apt-get update && apt-get install -y --no-install-recommends libxml2 libpam0g libcrypt1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && uv pip install --system --no-cache-dir 'ibm_db==3.3.0' 'ibm_db_sa==0.5.0'; \
+    fi
+
+# The slim image has no document parsers; add the light PDF/DOCX ones so RAG uploads work.
+RUN --mount=from=ghcr.io/astral-sh/uv:0.12.10,source=/uv,target=/bin/uv \
+    if [ "$USE_SLIM" = "true" ]; then \
+    uv pip install --system --no-cache-dir 'pypdf==6.21.2' 'docx2txt==0.9'; \
+    fi
+
 # Optional: PPTX parsing through unstructured may need spaCy's English model.
 # Keep this out of the default image to avoid the extra image bloat; deployments
 # with read-only site-packages can uncomment it and bake the model in.

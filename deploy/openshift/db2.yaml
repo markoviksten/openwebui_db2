@@ -1,0 +1,107 @@
+# Db2 Community Edition for Open WebUI (namespace-less; apply with `oc apply -n <ns>`).
+# Requires Secret "owui-secrets" with key DB2INST1_PASSWORD and the privileged SCC for SA "db2".
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: db2
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: db2-init
+data:
+  # Executed by the Db2 image after instance setup (/var/custom/*). Idempotent.
+  01-create-owui-db.sh: |
+    #!/bin/bash
+    rm -f /tmp/owui_ready
+    DB=${OWUI_DBNAME:-OWUIDB}
+    if su - db2inst1 -c "db2 list db directory" | grep -qi "Database name *= *$DB"; then
+      echo "(*) $DB already exists"
+    else
+      echo "(*) Creating $DB (UTF-8, 32K page)"
+      su - db2inst1 -c "db2 \"create database $DB using codeset UTF-8 territory US collate using IDENTITY pagesize 32 K\""
+    fi
+    su - db2inst1 -c "db2 connect to $DB && db2 'update db cfg for $DB using LOCKTIMEOUT 60' && db2 connect reset" || true
+    touch /tmp/owui_ready
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: db2-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 30Gi
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: db2
+spec:
+  replicas: 1
+  serviceName: db2
+  selector:
+    matchLabels:
+      app: db2
+  template:
+    metadata:
+      labels:
+        app: db2
+    spec:
+      serviceAccountName: db2
+      containers:
+        - name: db2
+          image: icr.io/db2_community/db2:12.1.5.0
+          env:
+            - { name: LICENSE, value: accept }
+            - { name: DB2INSTANCE, value: db2inst1 }
+            - { name: BLU, value: "false" }
+            - { name: ENABLE_ORACLE_COMPATIBILITY, value: "false" }
+            - { name: UPDATEAVAIL, value: "NO" }
+            - { name: TO_CREATE_SAMPLEDB, value: "false" }
+            - { name: REPODB, value: "false" }
+            - { name: IS_OSXFS, value: "false" }
+            - { name: PERSISTENT_HOME, value: "false" }
+            - { name: HADR_ENABLED, value: "false" }
+            - { name: ETCD_ENDPOINT, value: "" }
+            - { name: ETCD_USERNAME, value: "" }
+            - { name: ETCD_PASSWORD, value: "" }
+            - name: DB2INST1_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: owui-secrets, key: DB2INST1_PASSWORD }
+          ports:
+            - { containerPort: 50000, name: db2 }
+          readinessProbe:
+            exec:
+              command: [test, -f, /tmp/owui_ready]
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            failureThreshold: 80
+            timeoutSeconds: 5
+          resources:
+            requests: { cpu: "1", memory: 4Gi }
+            limits: { cpu: "4", memory: 8Gi }
+          securityContext:
+            privileged: true
+            runAsUser: 0
+          volumeMounts:
+            - { name: data, mountPath: /database }
+            - { name: init, mountPath: /var/custom }
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: db2-data }
+        - name: init
+          configMap:
+            name: db2-init
+            defaultMode: 0755
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: db2
+spec:
+  selector:
+    app: db2
+  ports:
+    - { name: db2, port: 50000, targetPort: 50000 }

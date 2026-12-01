@@ -6,7 +6,19 @@ from uuid import uuid4
 
 from open_webui.internal.db import Base
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import JSON, BigInteger, CheckConstraint, Column, Index, Text, UniqueConstraint, delete, func, update
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    CheckConstraint,
+    Column,
+    Index,
+    Text,
+    UniqueConstraint,
+    delete,
+    func,
+    select,
+    update,
+)
 
 log = logging.getLogger(__name__)
 
@@ -117,32 +129,44 @@ async def insert_notifications(
         from sqlalchemy.dialects.postgresql import insert
     elif dialect == 'sqlite':
         from sqlalchemy.dialects.sqlite import insert
-    else:
-        raise ValueError('Inbox requires SQLite or PostgreSQL')
+    elif dialect != 'db2':
+        raise ValueError('Inbox requires SQLite, PostgreSQL or Db2')
     try:
         now = time.time_ns()
+        rows = [
+            dict(
+                id=str(uuid4()),
+                user_id=user_id,
+                event_type=event_type,
+                event_key=event_key,
+                actor_type='user' if actor_id else 'system',
+                actor_id=actor_id,
+                resource_type=resource_type,
+                resource_id=resource_id,
+                object_type=object_type,
+                object_id=object_id,
+                data=payloads[event_type],
+                created_at=now,
+                updated_at=now,
+            )
+            for user_id, event_type in recipients.items()
+        ]
+        if dialect == 'db2':
+            # Db2 has no ON CONFLICT: insert one by one in savepoints, ignoring duplicates.
+            from sqlalchemy.exc import IntegrityError
+
+            inserted = set()
+            for row in rows:
+                try:
+                    async with db.begin_nested():
+                        await db.execute(Notification.__table__.insert().values(**row))
+                    inserted.add(row['user_id'])
+                except IntegrityError:
+                    continue
+            return inserted
         result = await db.execute(
-            insert(Notification)
-            .on_conflict_do_nothing(index_elements=['user_id', 'event_key'])
-            .returning(Notification.user_id),
-            [
-                dict(
-                    id=str(uuid4()),
-                    user_id=user_id,
-                    event_type=event_type,
-                    event_key=event_key,
-                    actor_type='user' if actor_id else 'system',
-                    actor_id=actor_id,
-                    resource_type=resource_type,
-                    resource_id=resource_id,
-                    object_type=object_type,
-                    object_id=object_id,
-                    data=payloads[event_type],
-                    created_at=now,
-                    updated_at=now,
-                )
-                for user_id, event_type in recipients.items()
-            ],
+            insert(Notification).on_conflict_do_nothing(index_elements=['user_id', 'event_key']).returning(Notification.user_id),
+            rows,
         )
         return set(result.scalars().all())
     except Exception:
@@ -156,6 +180,11 @@ async def delete_notifications(*, resource_type=None, resource_ids=None, object_
         if resource_type
         else (Notification.object_type == object_type) & Notification.object_id.in_(object_ids)
     )
+    if db.get_bind().dialect.name == 'db2':
+        # Db2 has no DELETE ... RETURNING: read the recipients first, then delete.
+        recipients = (await db.execute(select(Notification.user_id).where(condition))).scalars().all()
+        await db.execute(delete(Notification).where(condition))
+        return set(recipients)
     recipients = (
         (await db.execute(delete(Notification).where(condition).returning(Notification.user_id))).scalars().all()
     )

@@ -85,6 +85,8 @@ def _token_columns(dialect: str):
         extract = lambda key: cast(func.json_extract(ChatMessage.usage, f'$.{key}'), Integer)
     elif dialect == 'postgresql':
         extract = lambda key: cast(func.json_extract_path_text(ChatMessage.usage, key), Integer)
+    elif dialect == 'db2':
+        extract = lambda key: ChatMessage.usage[key].as_integer()
     else:
         raise NotImplementedError(f'Unsupported dialect: {dialect}')
 

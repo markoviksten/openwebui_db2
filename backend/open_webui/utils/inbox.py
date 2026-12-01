@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 
+from open_webui.internal.db_compat import recursive_cte
 from open_webui.models.notifications import Notification, insert_notifications
 from sqlalchemy import and_, false, or_, select, true
 from sqlalchemy.orm import load_only
@@ -115,13 +116,12 @@ async def resource_queries(user, db):
         )
 
     models = source_models()
-    # UNION (not UNION ALL) terminates even if legacy folder data contains a cycle.
-    folders = (
-        select(Folder.id)
-        .where(or_(Folder.user_id == user.id, grant('folder', Folder.id)))
-        .cte('inbox_folders', recursive=True)
+    # UNION (not UNION ALL) terminates even if legacy folder data contains a cycle (Db2: depth-capped).
+    folders = recursive_cte(
+        select(Folder.id).where(or_(Folder.user_id == user.id, grant('folder', Folder.id))),
+        lambda chain: select(Folder.id).where(Folder.parent_id == chain.c.id),
+        'inbox_folders',
     )
-    folders = folders.union(select(Folder.id).join(folders, Folder.parent_id == folders.c.id))
     queries = {}
     for kind in ('model', 'knowledge', 'prompt', 'skill', 'tool', 'note'):
         if not config.get('comments.enable') or (kind == 'note' and not await enabled('notes')):

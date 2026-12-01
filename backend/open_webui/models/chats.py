@@ -142,6 +142,20 @@ def chat_search_message_content_match_sql(dialect_name: str, key: str) -> str:
         content = "json_extract(message.content, '$')"
     elif dialect_name == 'postgresql':
         content = "CASE WHEN json_typeof(message.content) = 'string' THEN message.content #>> '{}' END"
+    elif dialect_name == 'db2':
+        # JSON_VALUE cannot read a scalar root, so strip the quotes of the stored JSON string.
+        content = (
+            "CASE WHEN SUBSTR(message.content, 1, 1) = '\"' "
+            'THEN SUBSTR(message.content, 2, LENGTH(message.content) - 2) END'
+        )
+        return f"""
+    EXISTS (
+        SELECT 1
+        FROM chat_message AS message
+        WHERE message.chat_id = chat.id
+        AND LOWER({content}) LIKE '%' || CAST(:{key} AS VARCHAR(2000)) || '%'
+    )
+    """
     else:
         raise NotImplementedError(f'Unsupported dialect: {dialect_name}')
 
@@ -2375,7 +2389,8 @@ class ChatTable:
                 # Safety filter: title must not contain actual null bytes
                 stmt = stmt.filter(text("Chat.title::text NOT LIKE '%\\x00%'"))
 
-            if exact_match_clause is not None:
+            # Db2 rejects subqueries in ORDER BY, so relevance ordering is skipped there.
+            if exact_match_clause is not None and dialect_name != 'db2':
                 stmt = stmt.order_by(case((exact_match_clause, 0), else_=1), Chat.updated_at.desc(), Chat.id)
             else:
                 stmt = stmt.order_by(Chat.updated_at.desc(), Chat.id)

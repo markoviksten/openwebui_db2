@@ -1,4 +1,5 @@
 from open_webui.models.access_grants import AccessGrants
+from open_webui.internal.db_compat import recursive_cte
 from open_webui.models.folders import Folder, FolderModel, Folders
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -38,11 +39,12 @@ async def has_folder_write_access(user_id: str, folder_id: str, db: AsyncSession
 def accessible_folder_ids(user_id: str, group_ids, permission: str = 'read'):
     """Select of the folders has_folder_access allows, for filtering lists in SQL."""
     granted = AccessGrants.has_grant_expression(user_id, 'folder', Folder.id, permission, group_ids)
-    # UNION (not UNION ALL) terminates even if a parent loop exists.
-    folders = (
-        select(Folder.id).where(or_(Folder.user_id == user_id, granted)).cte(f'{permission}_folders', recursive=True)
+    # UNION (not UNION ALL) terminates even if a parent loop exists (Db2: depth-capped, see recursive_cte).
+    folders = recursive_cte(
+        select(Folder.id).where(or_(Folder.user_id == user_id, granted)),
+        lambda chain: select(Folder.id).where(Folder.parent_id == chain.c.id),
+        f'{permission}_folders',
     )
-    folders = folders.union(select(Folder.id).join(folders, Folder.parent_id == folders.c.id))
     return select(folders.c.id)
 
 
